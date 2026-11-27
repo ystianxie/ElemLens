@@ -4,6 +4,7 @@ import importlib.metadata
 import json
 import sys
 import traceback
+from urllib.error import URLError
 from urllib.request import ProxyHandler, build_opener
 
 
@@ -36,13 +37,38 @@ def dispatch(request):
     version = importlib.metadata.version('DrissionPage')
     if request['action'] == 'check':
         return {'version': version, 'python': sys.executable}
+    if request['action'] == 'launch':
+        port = request.get('port')
+        if port is not None and (type(port) is not int or not 1 <= port <= 65535):
+            raise ValueError('请输入有效的本机调试端口')
+        options = ChromiumOptions()
+        if port is not None:
+            options.set_local_port(port)
+        else:
+            options.set_address(options.address)
+        if request.get('browser', '').strip():
+            options.set_browser_path(request['browser'].strip())
+        # Keep the script's persistent profile and never replace an existing browser.
+        options.new_env(False)
+        opener = build_opener(ProxyHandler({}))
+        try:
+            with opener.open('http://' + options.address + '/json/version', timeout=3) as response:
+                info = json.load(response)
+        except URLError:
+            options.headless(False)
+        else:
+            if not info.get('webSocketDebuggerUrl'):
+                raise ValueError('该端口未返回有效的 CDP 数据')
+            options.headless('headless' in info.get('User-Agent', '').lower())
+        browser = Chromium(options)
+        return {'endpoint': 'http://' + browser.address}
     options = ChromiumOptions(read_file=False).set_address(request['endpoint'].removeprefix('http://')).existing_only()
     # Match the existing browser mode: DP otherwise restarts a headless browser.
     opener = build_opener(ProxyHandler({}))
     with opener.open(request['endpoint'].rstrip('/') + '/json/version', timeout=5) as response:
         browser_info = json.load(response)
     options.headless('headless' in browser_info.get('User-Agent', '').lower())
-    # Never launch, navigate or close a user's browser from this adapter.
+    # Query actions never launch, navigate or close a user's browser.
     browser = Chromium(options)
     tab = browser.get_tab(request['targetId'])
     if not tab or tab.tab_id != request['targetId']:

@@ -350,7 +350,7 @@ async fn python_request(python: &str, request: Value) -> Result<Value, String> {
     drop(input);
     let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
         .await
-        .map_err(|_| "DP 校验超过 30 秒，已停止适配器".to_string())?
+        .map_err(|_| "DP 操作超过 30 秒，已停止适配器".to_string())?
         .map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() {
@@ -467,87 +467,16 @@ async fn save_settings(app: tauri::AppHandle, settings: Settings) -> Result<(), 
     .map_err(|e| e.to_string())
 }
 #[tauri::command]
-async fn browser_paths() -> Vec<String> {
-    let mut paths = Vec::new();
-    for (env, suffix) in [
-        ("ProgramFiles", r"Google\Chrome\Application\chrome.exe"),
-        (
-            "ProgramFiles(x86)",
-            r"Microsoft\Edge\Application\msedge.exe",
-        ),
-        ("LOCALAPPDATA", r"Google\Chrome\Application\chrome.exe"),
-    ] {
-        if let Some(base) = std::env::var_os(env) {
-            let path = PathBuf::from(base).join(suffix);
-            if path.is_file() {
-                paths.push(path.to_string_lossy().into());
-            }
-        }
-    }
-    paths
-}
-#[tauri::command]
 async fn launch_browser(
-    app: tauri::AppHandle,
+    python: String,
     browser: String,
     port: Option<u16>,
 ) -> Result<String, String> {
-    let path = PathBuf::from(&browser);
-    if !path.is_file() {
-        return Err("请选择 Chrome 或 Edge 的可执行文件".into());
+    if port == Some(0) {
+        return Err("请输入有效的本机调试端口".into());
     }
-    let requested_port = port.unwrap_or(0);
-    let listener = std::net::TcpListener::bind(("127.0.0.1", requested_port))
-        .map_err(|e| format!("CDP 端口 {requested_port} 无法使用：{e}"))?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    drop(listener);
-    let profiles = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|e| e.to_string())?
-        .join("browser-profiles");
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let profile = profiles.join(format!("session-{stamp}-{port}"));
-    tokio::fs::create_dir_all(&profile)
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut command = Command::new(path);
-    hidden(&mut command);
-    command
-        .arg(format!("--remote-debugging-port={port}"))
-        .arg(format!("--user-data-dir={}", profile.display()))
-        .args([
-            "--no-first-run",
-            "--no-default-browser-check",
-            "about:blank",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("启动浏览器失败：{e}"))?;
-    let address = format!("http://127.0.0.1:{port}");
-    wait_for_browser(&mut child, &address).await?;
-    Ok(address)
-}
-async fn wait_for_browser(child: &mut tokio::process::Child, address: &str) -> Result<(), String> {
-    for _ in 0..30 {
-        if inspect_browser(address.to_string()).await.is_ok() {
-            return Ok(());
-        }
-        if let Ok(Some(status)) = child.try_wait() {
-            // A launcher may exit successfully before the browser's CDP endpoint is ready.
-            if !status.success() {
-                return Err(format!("浏览器启动后退出：{status}"));
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    Err("浏览器已启动，但调试端口未就绪，请点击发现或手动连接".into())
+    let result = python_request(&python, json!({"action":"launch","browser":browser,"port":port})).await?;
+    endpoint(result["endpoint"].as_str().ok_or("DP 未返回浏览器调试地址")?)
 }
 fn main() {
     tauri::Builder::default()
@@ -579,7 +508,6 @@ fn main() {
             query_recording_step,
             load_settings,
             save_settings,
-            browser_paths,
             launch_browser
         ])
         .on_window_event(|window, event| {
@@ -622,79 +550,6 @@ mod tests {
         assert!(endpoint("http://example.com:9222").is_err());
         assert!(endpoint("http://127.0.0.1:9222/path").is_err());
     }
-    async fn exited_launcher(code: u32) -> tokio::process::Child {
-        #[cfg(windows)]
-        let mut command = {
-            let mut command = Command::new("cmd.exe");
-            command.args(["/C", &format!("exit {code}")]);
-            command
-        };
-        #[cfg(not(windows))]
-        let mut command = {
-            let mut command = Command::new("sh");
-            command.args(["-c", &format!("exit {code}")]);
-            command
-        };
-        hidden(&mut command);
-        let mut child = command.spawn().unwrap();
-        child.wait().await.unwrap();
-        child
-    }
-
-    async fn cdp_server(statuses: Vec<u16>) -> (String, tokio::task::JoinHandle<()>) {
-        use tokio::io::AsyncReadExt;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            for status in statuses {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut request = [0; 4096];
-                stream.read(&mut request).await.unwrap();
-                let body = r#"{"Browser":"Chrome/test","webSocketDebuggerUrl":"ws://127.0.0.1/devtools/browser/test"}"#;
-                let response = format!(
-                    "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(response.as_bytes()).await.unwrap();
-            }
-        });
-        (address, server)
-    }
-
-    #[tokio::test]
-    async fn successful_launcher_exit_waits_for_cdp() {
-        let mut child = exited_launcher(0).await;
-        let (address, server) = cdp_server(vec![503, 200]).await;
-        wait_for_browser(&mut child, &address).await.unwrap();
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn ready_cdp_takes_precedence_over_launcher_exit() {
-        let mut child = exited_launcher(1).await;
-        let (address, server) = cdp_server(vec![200]).await;
-        wait_for_browser(&mut child, &address).await.unwrap();
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn failed_launcher_exit_reports_error_when_cdp_is_unavailable() {
-        let mut child = exited_launcher(1).await;
-        let (address, server) = cdp_server(vec![503]).await;
-        let error = wait_for_browser(&mut child, &address).await.unwrap_err();
-        assert!(error.starts_with("浏览器启动后退出："), "{error}");
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn successful_launcher_exit_still_requires_a_ready_cdp_endpoint() {
-        let mut child = exited_launcher(0).await;
-        let (address, server) = cdp_server(vec![503; 30]).await;
-        let error = wait_for_browser(&mut child, &address).await.unwrap_err();
-        assert!(error.contains("调试端口未就绪"), "{error}");
-        server.await.unwrap();
-    }
-
     #[tokio::test]
     async fn bad_python() {
         assert!(

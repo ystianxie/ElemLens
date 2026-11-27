@@ -291,18 +291,12 @@ export default function App() {
     }
 
     async function launch() {
-        let path = settings.browser;
-        if (!path) {
-            const paths = await invoke<string[]>('browser_paths');
-            path = paths[0] ?? '';
-        }
-        if (!path) {
+        if (!settings.python.trim()) {
             setShowSettings(true);
-            throw Error('请先在设置中选择 Chrome 或 Edge 的可执行文件');
+            throw Error('请先配置脚本使用的 Python / DrissionPage 环境');
         }
-        await invoke('save_settings', {settings: {...settings, browser: path}});
-        setSettings(s => ({...s, browser: path}));
-        const endpoint = await launchBrowser(path, address);
+        await invoke('save_settings', {settings});
+        const endpoint = await launchBrowser(settings.python, settings.browser, address);
         await connect(endpoint);
     }
 
@@ -495,8 +489,8 @@ export default function App() {
                     })}>保存
                     </button>
                 </div>
-                <label>浏览器路径 <span>留空时优先寻找本机 Chrome，其次 Edge；每次启动使用独立配置目录</span></label>
-                <div className="setting-row"><input value={settings.browser} placeholder="自动检测 Chrome / Edge"
+                <label>浏览器路径 <span>留空沿用该 Python 环境的 DP 配置；使用与脚本相同的端口复用登录态</span></label>
+                <div className="setting-row"><input value={settings.browser} placeholder="留空使用 DP 配置中的浏览器"
                                                     onChange={e => setSettings(s => ({
                                                         ...s,
                                                         browser: e.target.value
